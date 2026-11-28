@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord.ext import commands
 
@@ -15,6 +16,7 @@ from quote_store import MessageLocks, QuoteStore
 QUOTES_CHANNEL_ID = 1440372391845953606
 QUOTE_EMOJI = "🟢"
 MIN_REACTIONS = 3
+VOICE_DOWNLOAD_TIMEOUT = 30
 JUMP_LINK = re.compile(
     r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/"
     r"(\d+)/(\d+)/(\d+)"
@@ -48,13 +50,56 @@ def reaction_count(message):
     )
 
 
-def quote_embed(message, count):
+def voice_attachment(message):
+    """Find native voice audio using discord.py's flag and attachment metadata."""
+    for attachment in message.attachments:
+        if attachment.is_voice_message():
+            return attachment
+    if message.flags.voice and message.attachments:
+        return message.attachments[0]
+    return None
+
+
+def is_voice_message(message):
+    return message.flags.voice or voice_attachment(message) is not None
+
+
+async def prepare_voice_audio(message, channel, existing_attachments=()):
+    """Return the upload file, whether audio is copied, and an optional status."""
+    attachment = voice_attachment(message)
+    if attachment is None:
+        note = (
+            "Recording unavailable. Open the original message to listen."
+            if is_voice_message(message) else None
+        )
+        return None, False, note
+    if any(item.filename == attachment.filename and item.size == attachment.size
+           for item in existing_attachments):
+        return None, True, None
+    if attachment.size > channel.guild.filesize_limit:
+        logger.warning("Voice recording exceeds the upload limit for message %s", message.id)
+        return None, False, "Recording exceeds this server's upload limit. Open the original message to listen."
+    try:
+        audio = await asyncio.wait_for(attachment.to_file(), timeout=VOICE_DOWNLOAD_TIMEOUT)
+        return audio, True, None
+    except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+        logger.exception("Unable to copy voice recording for message %s", message.id)
+        return None, False, "Audio copy unavailable. Open the original message to listen."
+
+
+def quote_embed(message, count, *, audio_copied=False, audio_note=None):
     content = message.content or ""
-    if getattr(message.flags, "is_voice_message", False):
+    if is_voice_message(message):
         content = "🎙️ **Voice Message**" + ("\n" + content if content else "")
-    attachments = "\n".join(item.url for item in message.attachments)
+    audio = voice_attachment(message) if audio_copied else None
+    attachments = "\n".join(
+        item.url for item in message.attachments
+        if audio is None or item.id != audio.id
+    )
     if attachments:
         content += ("\n" if content else "") + attachments
+    if audio_note:
+        content += ("\n\n" if content else "") + audio_note
     if not content:
         content = "*[Message had no text]*"
     if len(content) > 4096:
@@ -115,6 +160,32 @@ class QuoteBot(commands.Bot):
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id)
         await self.initialize_tracking()
 
+    async def publish_quote(self, original, channel, count, existing=None):
+        attachments = existing.attachments if existing is not None else ()
+        audio, copied, note = await prepare_voice_audio(original, channel, attachments)
+        try:
+            if existing is not None and not is_voice_message(original):
+                if not existing.embeds:
+                    return existing
+                embed = existing.embeds[0]
+                embed.set_footer(text=f"🟢 {count} reactions")
+            else:
+                embed = quote_embed(original, count, audio_copied=copied, audio_note=note)
+            if existing is not None:
+                kwargs = {"embed": embed}
+                if audio is not None:
+                    kwargs["attachments"] = [*attachments, audio]
+                return await existing.edit(**kwargs)
+            kwargs = {"embed": embed}
+            if audio is not None:
+                kwargs["file"] = audio
+            return await channel.send(**kwargs)
+        finally:
+            if audio is not None:
+                # Attachment.to_file wraps a caller-owned BytesIO buffer.
+                audio.close()
+                audio.fp.close()
+
     async def sync_reaction(self, channel_id, message_id, allow_create):
         if not await self.initialize_tracking():
             return
@@ -139,13 +210,10 @@ class QuoteBot(commands.Bot):
                     except discord.NotFound:
                         self.store.remove(message_id)
                     else:
-                        if quote.embeds:
-                            embed = quote.embeds[0]
-                            embed.set_footer(text=f"🟢 {count} reactions")
-                            await quote.edit(embed=embed)
+                        await self.publish_quote(original, channel, count, existing=quote)
                         return
                 if allow_create and count >= MIN_REACTIONS:
-                    quote = await channel.send(embed=quote_embed(original, count))
+                    quote = await self.publish_quote(original, channel, count)
                     self.store.save(message_id, source_id, quote.id)
             except discord.HTTPException:
                 logger.exception("Discord request failed while synchronizing quote for message %s", message_id)

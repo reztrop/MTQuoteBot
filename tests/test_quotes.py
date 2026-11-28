@@ -3,11 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
-from quote_bot import QUOTE_EMOJI, QuoteBot, original_ids, quote_embed
+from quote_bot import QUOTE_EMOJI, QuoteBot, is_voice_message, original_ids, quote_embed
 from quote_store import MessageLocks, QuoteStore
 
 
@@ -80,15 +80,15 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.reaction = SimpleNamespace(emoji=QUOTE_EMOJI, count=3)
         self.original = SimpleNamespace(
             id=1000, content="A quote", attachments=[],
-            flags=SimpleNamespace(is_voice_message=False),
+            flags=discord.MessageFlags(),
             author=SimpleNamespace(display_name="Example", display_avatar=SimpleNamespace(url="https://example.com/avatar.png")),
             jump_url="https://discord.com/channels/10/100/1000",
             reactions=[self.reaction],
         )
         self.source = SimpleNamespace(fetch_message=AsyncMock(return_value=self.original))
-        self.quote = SimpleNamespace(id=2000, embeds=[discord.Embed(description="A quote")], edit=AsyncMock())
+        self.quote = SimpleNamespace(id=2000, embeds=[discord.Embed(description="A quote")], attachments=[], edit=AsyncMock())
         self.quotes = SimpleNamespace(
-            guild=SimpleNamespace(id=10),
+            guild=SimpleNamespace(id=10, filesize_limit=10 * 1024 * 1024),
             fetch_message=AsyncMock(return_value=self.quote),
             send=AsyncMock(return_value=self.quote),
         )
@@ -202,10 +202,157 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_voice_and_long_attachment_content_fit_embed_limit(self):
         self.original.content = "a" * 4100
-        self.original.flags.is_voice_message = True
+        self.original.flags = discord.MessageFlags(voice=True)
         embed = quote_embed(self.original, 3)
         self.assertEqual(len(embed.description), 4096)
         self.assertTrue(embed.description.startswith("🎙️ **Voice Message**"))
+
+    def set_voice_recording(self, *, flagged=True, metadata=True):
+        self.audio_bytes = b"OggS-recording-payload"
+        self.download = AsyncMock(return_value=self.audio_bytes)
+        payload = {
+            "id": "3000", "filename": "voice-message.ogg",
+            "size": len(self.audio_bytes), "content_type": "audio/ogg",
+            "url": "https://cdn.example.com/voice-message.ogg",
+            "proxy_url": "https://media.example.com/voice-message.ogg",
+        }
+        if metadata:
+            payload.update(duration_secs=2.5, waveform="AQID")
+        attachment = discord.Attachment(
+            data=payload,
+            state=SimpleNamespace(http=SimpleNamespace(get_from_cdn=self.download)),
+        )
+        self.original.flags = discord.MessageFlags(voice=flagged)
+        self.original.content = ""
+        self.original.attachments = [attachment]
+        return attachment
+
+    async def test_real_discord_voice_flag_is_detected_without_attachment_metadata(self):
+        self.set_voice_recording(metadata=False)
+        self.assertTrue(self.original.flags.voice)
+        self.assertFalse(hasattr(self.original.flags, "is_voice_message"))
+        self.assertTrue(is_voice_message(self.original))
+        self.assertTrue(quote_embed(self.original, 3).description.startswith("🎙️ **Voice Message**"))
+
+    async def test_voice_attachment_metadata_detected_without_message_flag(self):
+        self.set_voice_recording(flagged=False)
+        self.assertTrue(is_voice_message(self.original))
+
+    async def test_new_voice_quote_uploads_exact_audio_and_closes_file(self):
+        recording = self.set_voice_recording()
+        sent = {}
+
+        async def capture_send(**kwargs):
+            sent.update(kwargs)
+            sent["bytes"] = kwargs["file"].fp.read()
+            return self.quote
+
+        self.quotes.send.side_effect = capture_send
+        await self.bot.sync_reaction(100, 1000, True)
+        self.assertEqual(sent["bytes"], self.audio_bytes)
+        self.assertEqual(sent["file"].filename, recording.filename)
+        self.assertTrue(sent["file"].fp.closed)
+        self.assertNotIn(recording.url, sent["embed"].description)
+        self.assertEqual(sent["embed"].author.url, self.original.jump_url)
+        self.assertEqual(sent["embed"].footer.text, "🟢 3 reactions")
+        self.assertEqual(self.bot.store.get(1000), (100, 2000))
+
+    async def test_existing_link_only_voice_quote_gets_audio_without_reposting(self):
+        recording = self.set_voice_recording()
+        self.bot.store.save(1000, 100, 2000)
+        uploaded = {}
+
+        async def capture_edit(**kwargs):
+            uploaded.update(kwargs)
+            uploaded["bytes"] = kwargs["attachments"][-1].fp.read()
+            return self.quote
+
+        self.quote.edit.side_effect = capture_edit
+        await self.bot.sync_reaction(100, 1000, False)
+        self.assertEqual(uploaded["bytes"], self.audio_bytes)
+        self.assertTrue(uploaded["attachments"][-1].fp.closed)
+        self.assertNotIn(recording.url, uploaded["embed"].description)
+        self.quotes.send.assert_not_awaited()
+        self.assertEqual(self.bot.store.get(1000), (100, 2000))
+
+    async def test_existing_voice_attachment_is_preserved_without_downloading(self):
+        recording = self.set_voice_recording()
+        self.bot.store.save(1000, 100, 2000)
+        self.quote.attachments = [SimpleNamespace(filename=recording.filename, size=recording.size)]
+        self.reaction.count = 2
+        await self.bot.sync_reaction(100, 1000, False)
+        self.download.assert_not_awaited()
+        self.assertNotIn("attachments", self.quote.edit.call_args.kwargs)
+        self.assertEqual(self.quote.edit.call_args.kwargs["embed"].footer.text, "🟢 2 reactions")
+
+    async def test_oversize_recording_uses_original_link_without_downloading(self):
+        recording = self.set_voice_recording()
+        self.quotes.guild.filesize_limit = recording.size - 1
+        with self.assertLogs("quote_bot", level="WARNING"):
+            await self.bot.sync_reaction(100, 1000, True)
+        kwargs = self.quotes.send.call_args.kwargs
+        self.assertNotIn("file", kwargs)
+        self.assertIn("upload limit", kwargs["embed"].description)
+        self.assertIn(recording.url, kwargs["embed"].description)
+        self.download.assert_not_awaited()
+
+    async def test_failed_download_can_be_retried_on_next_reaction(self):
+        self.set_voice_recording()
+        self.download.side_effect = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Attachment")
+        with self.assertLogs("quote_bot", level="ERROR"):
+            await self.bot.sync_reaction(100, 1000, True)
+        self.assertIn("Audio copy unavailable", self.quotes.send.call_args.kwargs["embed"].description)
+        self.download.side_effect = None
+        await self.bot.sync_reaction(100, 1000, True)
+        self.assertIn("attachments", self.quote.edit.call_args.kwargs)
+        self.assertNotIn("Audio copy unavailable", self.quote.edit.call_args.kwargs["embed"].description)
+        self.quotes.send.assert_awaited_once()
+
+    async def test_voice_download_timeout_uses_source_link(self):
+        self.set_voice_recording()
+        with patch("quote_bot.VOICE_DOWNLOAD_TIMEOUT", 0):
+            with self.assertLogs("quote_bot", level="ERROR"):
+                await self.bot.sync_reaction(100, 1000, True)
+        self.assertNotIn("file", self.quotes.send.call_args.kwargs)
+        self.assertIn("Audio copy unavailable", self.quotes.send.call_args.kwargs["embed"].description)
+
+    async def test_failed_upload_closes_audio_and_leaves_message_untracked(self):
+        self.set_voice_recording()
+        self.quotes.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions")
+        with self.assertLogs("quote_bot", level="ERROR"):
+            await self.bot.sync_reaction(100, 1000, True)
+        self.assertTrue(self.quotes.send.call_args.kwargs["file"].fp.closed)
+        self.assertIsNone(self.bot.store.get(1000))
+        self.assertEqual(self.bot.message_locks.entries, {})
+
+    async def test_concurrent_voice_reactions_copy_once(self):
+        recording = self.set_voice_recording()
+
+        async def capture_send(**kwargs):
+            await asyncio.sleep(0)
+            self.quote.attachments = [SimpleNamespace(filename=recording.filename, size=recording.size)]
+            return self.quote
+
+        self.quotes.send.side_effect = capture_send
+        await asyncio.gather(*(self.bot.sync_reaction(100, 1000, True) for _ in range(10)))
+        self.quotes.send.assert_awaited_once()
+        self.download.assert_awaited_once()
+        self.assertEqual(self.bot.store.get(1000), (100, 2000))
+
+    async def test_regular_attachment_keeps_its_link_without_audio_upload(self):
+        recording = self.set_voice_recording(flagged=False, metadata=False)
+        self.assertFalse(is_voice_message(self.original))
+        await self.bot.sync_reaction(100, 1000, True)
+        kwargs = self.quotes.send.call_args.kwargs
+        self.assertNotIn("file", kwargs)
+        self.assertIn(recording.url, kwargs["embed"].description)
+        self.download.assert_not_awaited()
+
+    async def test_voice_flag_with_missing_recording_explains_source_access(self):
+        self.original.flags = discord.MessageFlags(voice=True)
+        self.original.content = ""
+        await self.bot.sync_reaction(100, 1000, True)
+        self.assertIn("Recording unavailable", self.quotes.send.call_args.kwargs["embed"].description)
 
 
 if __name__ == "__main__":
