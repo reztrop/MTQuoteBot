@@ -4,11 +4,13 @@ Messages receiving at least three 🟢 reactions are copied into the configured 
 
 ## Voice quotes
 
-Voice messages use the same three-reaction trigger. The bot uploads a copy of the original recording as an audio file alongside its quote embed, preserving the author link and reaction count. The copy is a regular audio attachment; playback controls depend on the Discord client. No transcription or audio conversion is performed.
+Voice messages use the same three-reaction trigger. Each quote has a small green card with the author, source link, duration, and reaction count, followed by Discord's native waveform player. The original recording, duration, and waveform are preserved. Reaction changes edit the card; the native audio message stays in place.
 
-The destination channel also requires Attach Files permission. Recordings must fit the destination server's upload limit. If a recording is too large or its download fails, the quote explains that the original message is needed to listen. A later green-reaction event retries a missing copy, including for voice quotes created before audio uploads were supported. Quotes that already contain the recording keep their attachment during count updates.
+The destination channel requires Attach Files and Send Voice Messages permissions. Recordings must fit the server's upload limit and include native duration and waveform metadata. If posting fails, the card links to the original and a later green-reaction change retries the player. A failed conversion retains an existing legacy quote.
 
-Audio is copied when a qualifying quote is created or updated. Existing voice quotes are upgraded as green reactions change; deployment alone leaves historical posts untouched. The uploaded copy remains attached to the quote if the original recording is later deleted. The bot keeps no audio files on VPS storage.
+The database tracks both message IDs and an upload nonce to recover interrupted uploads. Card/player creation is serialized to keep each pair together. Deleted players are recreated on a later reaction event. A history scan can rebuild native pairs if the database is lost. Recordings are held in memory during ordinary posting; migration backups also preserve recordings privately on the VPS.
+
+To review legacy conversions, load the bot's `.env` and run `venv/bin/python migrate_voice_quotes.py`. Apply with `--apply` while `mtquotebot.service` is stopped. The script saves a private SQLite snapshot, recordings, original quote metadata, and a conversion report under `/var/backups/mtquotebot`. It verifies the new player before deleting the old quote. `--preview-state PATH` can adopt an approved preview pair. Review skipped sources in the report, then restart the service.
 
 ## Setup
 
@@ -16,13 +18,13 @@ Use Python 3.9 or later. Create the environment with `python3 -m venv venv`, the
 
 Copy `.env.example` to `.env` and set `DISCORD_BOT_TOKEN`. Keep this file private: on Linux, its owner should be the bot service account and its permissions should be `600`. Start the bot with `bash start.sh`; `PYTHON_BIN` can select a different Python environment.
 
-Set `QUOTES_CHANNEL_ID` in `quote_bot.py` for the destination channel. Enable Message Content Intent in the Discord Developer Portal. The bot needs access to source messages and the quotes channel, Read Message History, Send Messages, Embed Links, and Attach Files.
+Set `QUOTES_CHANNEL_ID` in `quote_bot.py` for the destination channel. Enable Message Content Intent in the Discord Developer Portal. The bot needs access to source messages and the quotes channel, Read Message History, Send Messages, Embed Links, Attach Files, and Send Voice Messages. The current migration tool targets the deployed quotes channel.
 
 ## Persistent tracking
 
-Quote IDs are stored in `data/quotes.sqlite3`. `QUOTE_STATE_DB` can specify a different location. Preserve this database during deployments and backups. It contains message IDs, not the Discord token or message bodies.
+Quote IDs are stored in `data/quotes.sqlite3`. `QUOTE_STATE_DB` can specify a different location. Preserve this database during deployments and backups. It contains message IDs, upload nonces, and a history checkpoint; the Discord token and message bodies are kept outside this database.
 
-At startup, the bot imports its existing quote posts by reading their original-message links. Later startups scan posts newer than the previous successful history scan. Recovery finishes before reactions are processed, including recovery of a post sent just before an interrupted database write. Existing duplicate posts are retained, with the first discovered post used for future updates.
+At startup, the bot imports quote cards by reading their original-message links and associates native players with the preceding bot card. Later startups scan posts newer than the previous successful history scan. Recovery finishes before reactions are processed. Existing duplicate cards are retained, with the first discovered card used for future updates.
 
 Only one bot process should use a given Discord token and tracking database. Per-message locks serialize quote creation and updates within that process. A restart retains saved quote IDs. Deleting the database triggers a new history import; removing historical links limits which old posts can be recovered.
 

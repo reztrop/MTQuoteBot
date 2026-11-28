@@ -11,12 +11,12 @@ import discord
 from discord.ext import commands
 
 from quote_store import MessageLocks, QuoteStore
+from native_voice import send_native_voice
 
 
 QUOTES_CHANNEL_ID = 1440372391845953606
 QUOTE_EMOJI = "🟢"
 MIN_REACTIONS = 3
-VOICE_DOWNLOAD_TIMEOUT = 30
 JUMP_LINK = re.compile(
     r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/"
     r"(\d+)/(\d+)/(\d+)"
@@ -64,27 +64,33 @@ def is_voice_message(message):
     return message.flags.voice or voice_attachment(message) is not None
 
 
-async def prepare_voice_audio(message, channel, existing_attachments=()):
-    """Return the upload file, whether audio is copied, and an optional status."""
-    attachment = voice_attachment(message)
-    if attachment is None:
-        note = (
-            "Recording unavailable. Open the original message to listen."
-            if is_voice_message(message) else None
-        )
-        return None, False, note
-    if any(item.filename == attachment.filename and item.size == attachment.size
-           for item in existing_attachments):
-        return None, True, None
-    if attachment.size > channel.guild.filesize_limit:
-        logger.warning("Voice recording exceeds the upload limit for message %s", message.id)
-        return None, False, "Recording exceeds this server's upload limit. Open the original message to listen."
-    try:
-        audio = await asyncio.wait_for(attachment.to_file(), timeout=VOICE_DOWNLOAD_TIMEOUT)
-        return audio, True, None
-    except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError):
-        logger.exception("Unable to copy voice recording for message %s", message.id)
-        return None, False, "Audio copy unavailable. Open the original message to listen."
+def native_card(original, count, *, note=None):
+    attachment = voice_attachment(original)
+    text = "🎙️ Voice message"
+    if attachment is not None and attachment.duration is not None:
+        seconds = round(attachment.duration)
+        text += f" · {seconds // 60}:{seconds % 60:02d}"
+    if note:
+        text += "\n\n" + note
+    embed = discord.Embed(description=text, color=discord.Color.green())
+    embed.set_author(name=original.author.display_name,
+                     icon_url=original.author.display_avatar.url, url=original.jump_url)
+    embed.set_footer(text=f"🟢 {count} reactions")
+    return embed
+
+
+def is_native_card(message):
+    return bool(message.embeds and
+                (message.embeds[0].description or "").startswith("🎙️ Voice message") and
+                "preview" not in (message.embeds[0].footer.text or "").lower())
+
+
+def native_matches(message, attachment):
+    if not message.flags.voice or len(message.attachments) != 1:
+        return False
+    audio = message.attachments[0]
+    return (audio.size == attachment.size and audio.duration == attachment.duration and
+            audio.waveform == attachment.waveform)
 
 
 def quote_embed(message, count, *, audio_copied=False, audio_note=None):
@@ -124,6 +130,7 @@ class QuoteBot(commands.Bot):
         self.message_locks = MessageLocks()
         self.tracking_ready = False
         self.recovery_lock = asyncio.Lock()
+        self.post_lock = asyncio.Lock()
 
     async def setup_hook(self):
         if self.store is None:
@@ -143,10 +150,21 @@ class QuoteBot(commands.Bot):
                 cursor = self.store.scan_cursor()
                 after = discord.Object(id=cursor) if cursor else None
                 imported = 0
+                pending_card = None
                 async for message in channel.history(limit=None, after=after, oldest_first=True):
+                    if message.author.id == self.user.id and getattr(message, "flags", discord.MessageFlags()).voice:
+                        if pending_card:
+                            source_id, source_channel, card_id = pending_card
+                            if self.store.get(source_id) == (source_channel, card_id) and self.store.voice_id(source_id) is None:
+                                self.store.set_voice(source_id, message.id)
+                        pending_card = None
+                        cursor = message.id
+                        continue
                     ids = original_ids(message, self.user.id, channel.guild.id)
                     if ids:
                         imported += self.store.import_quote(ids[0], ids[1], message.id)
+                    if message.author.id == self.user.id:
+                        pending_card = (ids[0], ids[1], message.id) if ids and is_native_card(message) else None
                     cursor = message.id
                 self.store.finish_scan(cursor)
                 self.tracking_ready = True
@@ -160,31 +178,74 @@ class QuoteBot(commands.Bot):
         logger.info("Logged in as %s (ID: %s)", self.user, self.user.id)
         await self.initialize_tracking()
 
-    async def publish_quote(self, original, channel, count, existing=None):
-        attachments = existing.attachments if existing is not None else ()
-        audio, copied, note = await prepare_voice_audio(original, channel, attachments)
-        try:
-            if existing is not None and not is_voice_message(original):
-                if not existing.embeds:
+    async def ensure_native_player(self, original, channel, card):
+        attachment = voice_attachment(original)
+        if attachment is None or attachment.duration is None or not attachment.waveform:
+            raise ValueError("Native voice metadata is unavailable")
+        if attachment.size > channel.guild.filesize_limit:
+            raise ValueError("Recording exceeds the server upload limit")
+        voice_id = self.store.voice_id(original.id)
+        if voice_id is not None:
+            try:
+                return await channel.fetch_message(voice_id)
+            except discord.NotFound:
+                self.store.clear_voice(original.id)
+        # Recover a player posted before an interrupted database write.
+        async for message in channel.history(limit=100, after=discord.Object(id=card.id), oldest_first=True):
+            if message.author.id != self.user.id:
+                continue
+            if native_matches(message, attachment):
+                self.store.set_voice(original.id, message.id)
+                return message
+            break
+        player = await send_native_voice(channel, attachment, nonce=self.store.voice_nonce(original.id))
+        self.store.set_voice(original.id, player.id)
+        return player
+
+    async def publish_native_quote(self, original, channel, count, existing=None):
+        async with self.post_lock:
+            legacy = existing is not None and not is_native_card(existing)
+            if existing is None or legacy:
+                card = await channel.send(embed=native_card(original, count), silent=True,
+                                          allowed_mentions=discord.AllowedMentions.none())
+                self.store.save(original.id, original.channel.id, card.id)
+            else:
+                card = existing
+                await card.edit(embed=native_card(original, count))
+            try:
+                await self.ensure_native_player(original, channel, card)
+            except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError):
+                logger.exception("Unable to publish native player for message %s", original.id)
+                if legacy:
+                    self.store.save(original.id, original.channel.id, existing.id)
+                    await card.delete()
+                    if existing.embeds:
+                        embed = existing.embeds[0]
+                        embed.set_footer(text=f"🟢 {count} reactions")
+                        await existing.edit(embed=embed)
                     return existing
+                await card.edit(embed=native_card(original, count, note="Recording unavailable. Open the original message to listen."))
+                return card
+            if legacy:
+                try:
+                    await existing.delete()
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException:
+                    logger.exception("Unable to remove superseded quote %s", existing.id)
+            return card
+
+    async def publish_quote(self, original, channel, count, existing=None):
+        if is_voice_message(original):
+            return await self.publish_native_quote(original, channel, count, existing)
+        if existing is not None:
+            if existing.embeds:
                 embed = existing.embeds[0]
                 embed.set_footer(text=f"🟢 {count} reactions")
-            else:
-                embed = quote_embed(original, count, audio_copied=copied, audio_note=note)
-            if existing is not None:
-                kwargs = {"embed": embed}
-                if audio is not None:
-                    kwargs["attachments"] = [*attachments, audio]
-                return await existing.edit(**kwargs)
-            kwargs = {"embed": embed}
-            if audio is not None:
-                kwargs["file"] = audio
-            return await channel.send(**kwargs)
-        finally:
-            if audio is not None:
-                # Attachment.to_file wraps a caller-owned BytesIO buffer.
-                audio.close()
-                audio.fp.close()
+                await existing.edit(embed=embed)
+            return existing
+        async with self.post_lock:
+            return await channel.send(embed=quote_embed(original, count))
 
     async def sync_reaction(self, channel_id, message_id, allow_create):
         if not await self.initialize_tracking():
@@ -208,6 +269,13 @@ class QuoteBot(commands.Bot):
                     try:
                         quote = await channel.fetch_message(tracked[1])
                     except discord.NotFound:
+                        old_voice_id = self.store.voice_id(message_id)
+                        if old_voice_id is not None:
+                            try:
+                                old_voice = await channel.fetch_message(old_voice_id)
+                                await old_voice.delete()
+                            except discord.NotFound:
+                                pass
                         self.store.remove(message_id)
                     else:
                         await self.publish_quote(original, channel, count, existing=quote)
